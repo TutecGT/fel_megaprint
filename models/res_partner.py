@@ -3,6 +3,7 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError, ValidationError
 from odoo.tools.float_utils import float_round
+import re
 import requests
 from lxml import etree
 import logging
@@ -15,10 +16,18 @@ class Partner(models.Model):
         if self.nit_facturacion_fel:
             vat = self.nit_facturacion_fel
             
+        if not vat:
+            raise UserError(_("Ingrese el NIT del contacto para consultarlo en SAT."))
         res = self.obtener_datos_facturacion_fel(vat)
+        if not res['nombre']:
+            raise UserError(_("NIT inválido o no encontrado en SAT: %s", vat or ''))
         self.nombre_facturacion_fel = res['nombre']
 
     def obtener_datos_facturacion_fel(self, vat):
+        # Megaprint solo acepta dígitos y K (patrón NITType): quitar guiones, espacios y puntos.
+        vat = re.sub(r'[^0-9A-Za-z]', '', vat or '').upper()
+        if not vat:
+            return { 'nombre': '', 'nit': '', 'mensaje': '' }
         res = self._datos_sat(self.env.company, vat)
         if not res['nombre']:
             res = self._datos_sat_cui(self.env.company, vat)
