@@ -2,7 +2,7 @@
 
 {
     'name': 'FEL Megaprint',
-    'version': '1.6',
+    'version': '1.7',
     'category': 'Custom',
     'description': """ Integración con factura electrónica de Megaprint """,
     'author': 'aquíH',

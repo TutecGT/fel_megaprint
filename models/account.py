@@ -23,8 +23,10 @@ class AccountMove(models.Model):
     def _post(self, soft=True):
         if self.env.context.get('skip_fel_certification'):
             return super(AccountMove, self)._post(soft)
-        if self.certificar():
-            return super(AccountMove, self)._post(soft)
+        # Igual que Infile (aquíH e3d7ae2): un error de certificación se levanta en certificar()
+        # y la factura no se publica; si no hay error, siempre se publica.
+        self.certificar()
+        return super(AccountMove, self)._post(soft)
 
     def certificar(self):
         for factura in self:

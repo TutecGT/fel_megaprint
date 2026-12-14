@@ -28,6 +28,9 @@ class Partner(models.Model):
         vat = re.sub(r'[^0-9A-Za-z]', '', vat or '').upper()
         if not vat:
             return { 'nombre': '', 'nit': '', 'mensaje': '' }
+        # Un DPI válido se consulta directo como CUI (un NIT no tiene 13 dígitos).
+        if self.es_cui(vat):
+            return self._datos_sat_cui(self.env.company, vat)
         res = self._datos_sat(self.env.company, vat)
         if not res['nombre']:
             res = self._datos_sat_cui(self.env.company, vat)
