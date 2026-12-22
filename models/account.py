@@ -162,7 +162,13 @@ class AccountMove(models.Model):
                 r = requests.post('https://'+request_url+'.ifacere-fel.com/'+request_path+'api/anularDocumentoXML', data=data.encode('utf-8'), headers=headers)
                 resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
 
-                if len(resultadoXML.xpath("//listado_errores")) > 0:
+                errores = resultadoXML.xpath("//listado_errores//cod_error/text()")
+                # TEMPORAL (solo para probar en staging, no llevar a producción): en el ambiente de
+                # pruebas Megaprint responde FEL_GEN110 a una anulación válida, porque esos documentos
+                # no llegan a SAT (ticket #142071). Se toma como aceptada para probar el flujo de Odoo.
+                if factura.company_id.pruebas_fel and errores == ['FEL_GEN110']:
+                    errores = []
+                if errores or (len(resultadoXML.xpath("//listado_errores")) > 0 and not factura.company_id.pruebas_fel):
                     raise UserError(r.text)
 
                 vals = {
