@@ -28,6 +28,57 @@ class AccountMove(models.Model):
         self.certificar()
         return super(AccountMove, self)._post(soft)
 
+    # "No se ha encontrado un documento con el uuid enviado"
+    MEGAPRINT_NO_ENCONTRADO = '016'
+
+    @api.model
+    def _megaprint_datos_dte(self, raiz):
+        """Datos que identifican un DTE, para comparar el certificado con el de la factura."""
+        ns = {'dte': 'http://www.sat.gob.gt/dte/fel/0.2.0'}
+        atributo = lambda ruta: (raiz.xpath(ruta, namespaces=ns) or [''])[0]
+        return (
+            atributo('.//dte:DatosGenerales/@Tipo'),
+            atributo('.//dte:Emisor/@NITEmisor'),
+            atributo('.//dte:Receptor/@IDReceptor'),
+            atributo('.//dte:DatosGenerales/@FechaHoraEmision')[:10],
+            float(atributo('.//dte:GranTotal/text()') or 0),
+        )
+
+    def _megaprint_buscar_certificado(self, dte, uuid_factura, url_api, headers):
+        """Busca si Megaprint ya certificó esta factura. Devuelve (xml_certificado, error).
+
+        A diferencia de Infile, reenviar una factura ya certificada NO devuelve la existente: Megaprint
+        emite otra. Por eso solo se envía (ambos valores en False) cuando es seguro que no hay ninguna.
+        Un documento rechazado también aparece en verificarDocumento, pero no tiene XML.
+        """
+        self.ensure_one()
+        data = '<?xml version="1.0" encoding="UTF-8"?><VerificaDocumentoRequest id="{}"></VerificaDocumentoRequest>'.format(uuid_factura)
+        r = requests.post(url_api+'verificarDocumento', data=data.encode('utf-8'), headers=headers)
+        logging.warning(data)
+        logging.warning(r.text)
+        resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
+        uuids = [nodo.text for nodo in resultadoXML.xpath("//listado_documentos//uuid") if nodo.text]
+        if resultadoXML.xpath("//listado_errores") or (resultadoXML.xpath("//listado_documentos") and not uuids):
+            return False, r.text
+
+        for uuid_documento in uuids:
+            data = '<?xml version="1.0" encoding="UTF-8"?><RetornaXMLRequest><uuid>{}</uuid></RetornaXMLRequest>'.format(uuid_documento)
+            r = requests.post(url_api+'retornarXML', data=data.encode('utf-8'), headers=headers)
+            resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
+            if resultadoXML.xpath("//xml_dte"):
+                xml_certificado = resultadoXML.xpath("//xml_dte")[0].text
+                certificado = etree.XML(bytes(xml_certificado, encoding='utf-8'))
+                if self._megaprint_datos_dte(certificado) == self._megaprint_datos_dte(dte):
+                    return xml_certificado, False
+                # En pruebas, el número interno se repite al reconstruir la base: es de otra factura.
+                if not self.company_id.pruebas_fel:
+                    return False, _(
+                        "Megaprint ya certificó esta factura con otros datos (autorización %s). "
+                        "Revise ese documento antes de volver a certificar.", uuid_documento)
+            elif [nodo.text for nodo in resultadoXML.xpath("//cod_error")] != [self.MEGAPRINT_NO_ENCONTRADO]:
+                return False, r.text
+        return False, False
+
     def certificar(self):
         for factura in self:
             if factura.requiere_certificacion('megaprint'):
@@ -57,63 +108,53 @@ class AccountMove(models.Model):
 
                 if len(resultadoXML.xpath("//token")) > 0:
                     token = resultadoXML.xpath("//token")[0].text
-                    uuid_factura = str(uuid.uuid5(uuid.NAMESPACE_OID, str(factura.id))).upper()
-
+                    url_api = 'https://'+request_url+'.ifacere-fel.com/'+request_path+'api/'
                     headers = { "Content-Type": "application/xml", "authorization": "Bearer "+token }
-                    data = '<?xml version="1.0" encoding="UTF-8"?><VerificaDocumentoRequest id="{}"></VerificaDocumentoRequest>'.format(uuid_factura)
-                    r = requests.post('https://'+request_url+'.ifacere-fel.com/'+request_path+'api/verificarDocumento', data=data.encode('utf-8'), headers=headers)
-                    logging.warning(data)
-                    logging.warning(r.text)
-                    resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
 
-                    if len(resultadoXML.xpath("//listado_documentos")) == 0:
-                        headers = { "Content-Type": "application/xml", "authorization": "Bearer "+token }
+                    uuid_factura = str(uuid.uuid5(uuid.NAMESPACE_OID, str(factura.id))).upper()
+                    xml_certificado, error = factura._megaprint_buscar_certificado(dte, uuid_factura, url_api, headers)
+                    if error:
+                        factura.error_certificador(error)
+                        continue
+
+                    if not xml_certificado:
                         data = '<?xml version="1.0" encoding="UTF-8"?><FirmaDocumentoRequest id="{}"><xml_dte><![CDATA[{}]]></xml_dte></FirmaDocumentoRequest>'.format(uuid_factura, xml_sin_firma)
                         r = requests.post('https://'+request_url_firma+'api.soluciones-mega.com/api/solicitaFirma', data=data.encode('utf-8'), headers=headers)
                         logging.warning(r.text)
                         resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
-
-                        if len(resultadoXML.xpath("//xml_dte")) > 0:
-                            xml_con_firma = resultadoXML.xpath("//xml_dte")[0].text
-
-                            headers = { "Content-Type": "application/xml", "authorization": "Bearer "+token }
-                            data = '<?xml version="1.0" encoding="UTF-8"?><RegistraDocumentoXMLRequest id="{}"><xml_dte><![CDATA[{}]]></xml_dte></RegistraDocumentoXMLRequest>'.format(uuid_factura, xml_con_firma)
-                            logging.warning(data)
-                            r = requests.post('https://'+request_url+'.ifacere-fel.com/'+request_path+'api/registrarDocumentoXML', data=data.encode('utf-8'), headers=headers)
-                            logging.warning(r.text)
-                            resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
-
-                            if len(resultadoXML.xpath("//listado_errores")) == 0:
-                                xml_certificado = resultadoXML.xpath("//xml_dte")[0].text
-                                xml_certificado_root = etree.XML(bytes(xml_certificado, encoding='utf-8'))
-                                numero_autorizacion = xml_certificado_root.find(".//{http://www.sat.gob.gt/dte/fel/0.2.0}NumeroAutorizacion")
-
-                                factura.firma_fel = numero_autorizacion.text
-                                factura.serie_fel = numero_autorizacion.get("Serie")
-                                factura.numero_fel = numero_autorizacion.get("Numero")
-                                factura.documento_xml_fel = xmls_base64
-                                factura.resultado_xml_fel = base64.b64encode(bytes(xml_certificado, encoding='utf-8'))
-                                factura.certificador_fel = "megaprint"
-
-                                headers = { "Content-Type": "application/xml", "authorization": "Bearer "+token }
-                                data = '<?xml version="1.0" encoding="UTF-8"?><RetornaPDFRequest><uuid>{}</uuid></RetornaPDFRequest>'.format(factura.firma_fel)
-                                r = requests.post('https://'+request_url+'.ifacere-fel.com/'+request_path+'api/retornarPDF', data=data, headers=headers)
-                                resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
-                                if len(resultadoXML.xpath("//listado_errores")) == 0:
-                                    pdf = resultadoXML.xpath("//pdf")[0].text
-                                    factura.pdf_fel = pdf
-                                else:
-                                    factura.error_certificador(r.text)
-
-                            else:
-                                factura.error_certificador(r.text)
-
-                        else:
+                        if not resultadoXML.xpath("//xml_dte"):
                             factura.error_certificador(r.text)
-                            
+                            continue
+                        xml_con_firma = resultadoXML.xpath("//xml_dte")[0].text
+
+                        data = '<?xml version="1.0" encoding="UTF-8"?><RegistraDocumentoXMLRequest id="{}"><xml_dte><![CDATA[{}]]></xml_dte></RegistraDocumentoXMLRequest>'.format(uuid_factura, xml_con_firma)
+                        logging.warning(data)
+                        r = requests.post(url_api+'registrarDocumentoXML', data=data.encode('utf-8'), headers=headers)
+                        logging.warning(r.text)
+                        resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
+                        if resultadoXML.xpath("//listado_errores"):
+                            factura.error_certificador(r.text)
+                            continue
+                        xml_certificado = resultadoXML.xpath("//xml_dte")[0].text
+
+                    xml_certificado_root = etree.XML(bytes(xml_certificado, encoding='utf-8'))
+                    numero_autorizacion = xml_certificado_root.find(".//{http://www.sat.gob.gt/dte/fel/0.2.0}NumeroAutorizacion")
+
+                    factura.firma_fel = numero_autorizacion.text
+                    factura.serie_fel = numero_autorizacion.get("Serie")
+                    factura.numero_fel = numero_autorizacion.get("Numero")
+                    factura.documento_xml_fel = xmls_base64
+                    factura.resultado_xml_fel = base64.b64encode(bytes(xml_certificado, encoding='utf-8'))
+                    factura.certificador_fel = "megaprint"
+
+                    data = '<?xml version="1.0" encoding="UTF-8"?><RetornaPDFRequest><uuid>{}</uuid></RetornaPDFRequest>'.format(factura.firma_fel)
+                    r = requests.post(url_api+'retornarPDF', data=data, headers=headers)
+                    resultadoXML = etree.XML(bytes(r.text, encoding='utf-8'))
+                    if len(resultadoXML.xpath("//listado_errores")) == 0:
+                        factura.pdf_fel = resultadoXML.xpath("//pdf")[0].text
                     else:
-                        factura.error_certificador("La factura ya fue validada, por lo que no puede ser validada nuevamente: ".format(r.text))
-                        
+                        factura.error_certificador(r.text)
+
                 else:
                     factura.error_certificador(r.text)
 
